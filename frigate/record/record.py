@@ -36,6 +36,7 @@ def manage_recordings(config: FrigateConfig) -> None:
         pragmas={
             "auto_vacuum": "FULL",  # Does not defragment database
             "cache_size": -32 * 1000,  # 32MB per-connection cache (relies on shared OS page cache)
+            "mmap_size": 64 * 1024 * 1024,  # 64MB shared kernel mmap read window
             "synchronous": "NORMAL",  # Safe when using WAL https://www.sqlite.org/pragma.html#pragma_synchronous
             "temp_store": "MEMORY",
         },

@@ -9,6 +9,7 @@ import signal
 import threading
 from wsgiref.simple_server import make_server
 
+import cv2
 from setproctitle import setproctitle
 from ws4py.server.wsgirefserver import (
     WebSocketWSGIHandler,
@@ -75,6 +76,7 @@ def output_frames(
 ):
     threading.current_thread().name = "output"
     setproctitle("frigate.output")
+    cv2.setNumThreads(1)
 
     stop_event = mp.Event()
 

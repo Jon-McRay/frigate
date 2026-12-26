@@ -276,6 +276,7 @@ class FrigateApp:
             pragmas={
                 "auto_vacuum": "FULL",  # Does not defragment database
                 "cache_size": -64 * 1000,  # 64MB per-connection cache (relies on shared OS page cache)
+                "mmap_size": 64 * 1024 * 1024,  # 64MB shared kernel mmap read window
                 "synchronous": "NORMAL",  # Safe when using WAL https://www.sqlite.org/pragma.html#pragma_synchronous
                 "temp_store": "MEMORY",
             },

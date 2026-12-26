@@ -505,6 +505,10 @@ def track_camera(
     setproctitle(f"frigate.process:{name}")
     listen()
 
+    # OpenCV only sees small images here, and its default per-core thread
+    # pool burns ~5x the CPU of running them inline (backported from dev)
+    cv2.setNumThreads(1)
+
     frame_queue = camera_metrics.frame_queue
 
     frame_shape = config.frame_shape
