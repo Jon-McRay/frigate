@@ -5,10 +5,11 @@ import datetime
 import logging
 import os
 import random
+import shutil
 import string
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from multiprocessing.synchronize import Event as MpEvent
 from pathlib import Path
 from typing import Any
@@ -82,7 +83,12 @@ class SegmentInfo:
         return not keep
 
 
+MAX_CONCURRENT_SEGMENT_MOVES = 4
+
+
 class RecordingMaintainer(threading.Thread):
+    move_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEGMENT_MOVES)
+
     def __init__(self, config: FrigateConfig, stop_event: MpEvent):
         super().__init__(name="recording_maintainer")
         self.config = config
@@ -98,12 +104,13 @@ class RecordingMaintainer(threading.Thread):
         self.recordings_publisher = RecordingsDataPublisher()
 
         self.stop_event = stop_event
-        self.object_recordings_info: dict[str, list] = defaultdict(list)
-        self.audio_recordings_info: dict[str, list] = defaultdict(list)
+        self.object_recordings_info: dict[str, deque] = defaultdict(deque)
+        self.audio_recordings_info: dict[str, deque] = defaultdict(deque)
         self.end_time_cache: dict[str, tuple[datetime.datetime, float]] = {}
         self.unexpected_cache_files_logged: bool = False
 
     async def move_files(self) -> None:
+        self.move_semaphore = asyncio.Semaphore(MAX_CONCURRENT_SEGMENT_MOVES)
         cache_files = [
             d
             for d in os.listdir(CACHE_DIR)
@@ -154,7 +161,7 @@ class RecordingMaintainer(threading.Thread):
                     RecordingsDataTypeEnum.latest.value,
                 )
 
-        files_in_use = []
+        files_in_use: set[str] = set()
         for process in psutil.process_iter():
             try:
                 if process.name() != "ffmpeg":
@@ -163,7 +170,7 @@ class RecordingMaintainer(threading.Thread):
                 if file_list:
                     for nt in file_list:
                         if nt.path.startswith(CACHE_DIR):
-                            files_in_use.append(nt.path.split("/")[-1])
+                            files_in_use.add(nt.path.split("/")[-1])
             except psutil.Error:
                 continue
 
@@ -251,20 +258,21 @@ class RecordingMaintainer(threading.Thread):
         tasks = []
         for camera, recordings in grouped_recordings.items():
             # clear out all the object recording info for old frames
-            while (
-                len(self.object_recordings_info[camera]) > 0
-                and self.object_recordings_info[camera][0][0]
-                < recordings[0]["start_time"].timestamp()
-            ):
-                self.object_recordings_info[camera].pop(0)
+            obj_info = self.object_recordings_info[camera]
+            oldest_ts = recordings[0]["start_time"].timestamp()
+            while len(obj_info) > 0 and obj_info[0][0] < oldest_ts:
+                if isinstance(obj_info, deque):
+                    obj_info.popleft()
+                else:
+                    obj_info.pop(0)
 
             # clear out all the audio recording info for old frames
-            while (
-                len(self.audio_recordings_info[camera]) > 0
-                and self.audio_recordings_info[camera][0][0]
-                < recordings[0]["start_time"].timestamp()
-            ):
-                self.audio_recordings_info[camera].pop(0)
+            aud_info = self.audio_recordings_info[camera]
+            while len(aud_info) > 0 and aud_info[0][0] < oldest_ts:
+                if isinstance(aud_info, deque):
+                    aud_info.popleft()
+                else:
+                    aud_info.pop(0)
 
             # get all reviews with the end time after the start of the oldest cache file
             # or with end_time None
@@ -326,7 +334,10 @@ class RecordingMaintainer(threading.Thread):
                     continue
                 info = recordings_info[camera]
                 while info and info[0][0] < expire_before:
-                    info.pop(0)
+                    if isinstance(info, deque):
+                        info.popleft()
+                    else:
+                        info.pop(0)
 
     def drop_segment(self, cache_path: str) -> None:
         Path(cache_path).unlink(missing_ok=True)
@@ -633,35 +644,43 @@ class RecordingMaintainer(threading.Thread):
         try:
             if not os.path.exists(file_path):
                 start_frame = datetime.datetime.now().timestamp()
+                staged_path = f"{cache_path}.faststart.tmp"
 
-                # add faststart to kept segments to improve metadata reading
-                p = await asyncio.create_subprocess_exec(
-                    self.config.ffmpeg.ffmpeg_path,
-                    "-hide_banner",
-                    "-y",
-                    "-i",
-                    cache_path,
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    "-metadata",
-                    f"creation_time={start_time.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}",
-                    file_path,
-                    stderr=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.DEVNULL,
-                )
-                await p.wait()
-
-                if p.returncode != 0:
-                    logger.error(f"Unable to convert {cache_path} to {file_path}")
-                    if p.stderr:
-                        logger.error((await p.stderr.read()).decode("ascii"))
-                    return None
-                else:
-                    logger.debug(
-                        f"Copied {file_path} in {datetime.datetime.now().timestamp() - start_frame} seconds."
+                async with self.move_semaphore:
+                    # add faststart to kept segments to improve metadata reading
+                    p = await asyncio.create_subprocess_exec(
+                        self.config.ffmpeg.ffmpeg_path,
+                        "-hide_banner",
+                        "-y",
+                        "-i",
+                        cache_path,
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        "-metadata",
+                        f"creation_time={start_time.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}",
+                        "-f",
+                        "mp4",
+                        staged_path,
+                        stderr=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.DEVNULL,
                     )
+                    await p.wait()
+
+                    if p.returncode != 0:
+                        logger.error(f"Unable to convert {cache_path} to {file_path}")
+                        if p.stderr:
+                            logger.error((await p.stderr.read()).decode("ascii"))
+                        Path(staged_path).unlink(missing_ok=True)
+                        return None
+
+                    if os.path.exists(staged_path):
+                        await asyncio.to_thread(shutil.move, staged_path, file_path)
+
+                logger.debug(
+                    f"Copied {file_path} in {datetime.datetime.now().timestamp() - start_frame} seconds."
+                )
 
                 try:
                     # get the segment size of the cache file
