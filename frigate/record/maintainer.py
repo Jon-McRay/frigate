@@ -1105,7 +1105,7 @@ class RecordingMaintainer(threading.Thread):
                         return None
 
                     if os.path.exists(staged_path):
-                        await asyncio.to_thread(_move_staged_file, staged_path, file_path)
+                        _move_staged_file(staged_path, file_path)
 
                 logger.debug(
                     f"Copied {file_path} in {datetime.datetime.now().timestamp() - start_frame} seconds."
