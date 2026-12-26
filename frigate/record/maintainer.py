@@ -50,6 +50,20 @@ from frigate.util.services import get_video_properties
 
 logger = logging.getLogger(__name__)
 
+
+def _move_staged_file(src: str, dst: str) -> None:
+    """Move a staged segment to its destination without copystat metadata calls.
+
+    shutil.move() across filesystems calls shutil.copy2() -> copystat(), which
+    raises PermissionError/OSError on SMB/CIFS/NFS mounts that disallow chmod
+    or utime. Using os.replace() with a shutil.copyfile() fallback avoids that.
+    """
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+        Path(src).unlink(missing_ok=True)
+
 STALE_RECORDINGS_INFO_TTL = MAX_SEGMENTS_IN_CACHE * MAX_SEGMENT_DURATION * 2
 
 # cache filenames have whole-second resolution, so a contiguous segment's
@@ -1091,7 +1105,7 @@ class RecordingMaintainer(threading.Thread):
                         return None
 
                     if os.path.exists(staged_path):
-                        await asyncio.to_thread(shutil.move, staged_path, file_path)
+                        await asyncio.to_thread(_move_staged_file, staged_path, file_path)
 
                 logger.debug(
                     f"Copied {file_path} in {datetime.datetime.now().timestamp() - start_frame} seconds."
