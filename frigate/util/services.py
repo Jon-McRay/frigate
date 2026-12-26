@@ -1641,7 +1641,10 @@ def auto_detect_hwaccel() -> str:
 
 
 async def get_video_properties(
-    ffmpeg, url: str, get_duration: bool = False
+    ffmpeg,
+    url: str,
+    get_duration: bool = False,
+    get_playback_index: bool = False,
 ) -> dict[str, Any]:
     async def probe_with_ffprobe(
         url: str,
@@ -1656,8 +1659,10 @@ async def get_video_properties(
         bool | None,
         int | None,
         str | None,
+        list[int] | None,
+        float | None,
     ]:
-        """Probe using ffprobe: returns (valid, width, height, fourcc, video_codec, duration, has_audio, audio_rate, audio_codec).
+        """Probe using ffprobe: returns (valid, width, height, fourcc, video_codec, duration, has_audio, audio_rate, audio_codec, keyframes, audio_duration).
 
         ffprobe reports the codec name directly, so fourcc and
         video_codec are the same value on this path.
@@ -1672,10 +1677,18 @@ async def get_video_properties(
             "quiet",
             "-print_format",
             "json",
-            "-show_format",
-            "-show_streams",
-            url,
         ]
+        if get_playback_index:
+            cmd += [
+                "-show_entries",
+                "format=duration:stream=codec_type,codec_name,width,height,sample_rate:packet=codec_type,stream_index,pts_time,duration_time,flags",
+            ]
+        else:
+            cmd += [
+                "-show_format",
+                "-show_streams",
+            ]
+        cmd.append(url)
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1689,17 +1702,17 @@ async def get_video_properties(
                     clean_camera_user_pass(url),
                     rtsp_transport or "default",
                 )
-                return False, 0, 0, None, None, -1, None, None, None
+                return False, 0, 0, None, None, -1, None, None, None, None, None
 
             if proc.returncode != 0:
-                return False, 0, 0, None, None, -1, None, None, None
+                return False, 0, 0, None, None, -1, None, None, None, None, None
 
             data = json.loads(stdout.decode())
             video_streams = [
                 s for s in data.get("streams", []) if s.get("codec_type") == "video"
             ]
             if not video_streams:
-                return False, 0, 0, None, None, -1, None, None, None
+                return False, 0, 0, None, None, -1, None, None, None, None, None
 
             v = video_streams[0]
             width = int(v.get("width", 0))
@@ -1725,6 +1738,39 @@ async def get_video_properties(
                     audio_rate = None
                 audio_codec = audio_streams[0].get("codec_name")
 
+            keyframes: list[int] | None = None
+            audio_duration: float | None = None
+            if get_playback_index:
+                kf_by_stream: dict[int, list[int]] = {}
+                audio_by_stream: dict[int, float] = {}
+                for pkt in data.get("packets", []):
+                    ctype = pkt.get("codec_type")
+                    idx = pkt.get("stream_index")
+                    if idx is None:
+                        continue
+                    try:
+                        stream_idx = int(idx)
+                        if ctype == "video":
+                            stream_kfs = kf_by_stream.setdefault(stream_idx, [])
+                            if "K" in (pkt.get("flags") or ""):
+                                pts = pkt.get("pts_time")
+                                if pts is not None:
+                                    stream_kfs.append(int(float(pts) * 1000))
+                        elif ctype == "audio":
+                            dur = pkt.get("duration_time")
+                            if dur is not None:
+                                audio_by_stream[stream_idx] = (
+                                    audio_by_stream.get(stream_idx, 0.0) + float(dur)
+                                )
+                    except (TypeError, ValueError):
+                        continue
+                keyframes = (
+                    kf_by_stream[min(kf_by_stream)] if kf_by_stream else []
+                )
+                audio_duration = (
+                    audio_by_stream[min(audio_by_stream)] if audio_by_stream else 0.0
+                )
+
             return (
                 True,
                 width,
@@ -1735,9 +1781,11 @@ async def get_video_properties(
                 has_audio,
                 audio_rate,
                 audio_codec,
+                keyframes,
+                audio_duration,
             )
         except (json.JSONDecodeError, ValueError, KeyError, sp.SubprocessError):
-            return False, 0, 0, None, None, -1, None, None, None
+            return False, 0, 0, None, None, -1, None, None, None, None, None
         finally:
             # callers run in a per-cycle event loop, and an ffprobe still
             # running when that loop closes is finalized against a dead loop
@@ -1793,6 +1841,8 @@ async def get_video_properties(
         cap.release()
         return valid, width, height, fourcc, None, duration, None, None, None
 
+    keyframes: list[int] | None = None
+    audio_duration: float | None = None
     is_rtsp = url.startswith("rtsp://")
 
     if is_rtsp:
@@ -1809,6 +1859,8 @@ async def get_video_properties(
             has_audio,
             audio_rate,
             audio_codec,
+            keyframes,
+            audio_duration,
         ) = await probe_with_ffprobe(url)
     elif get_duration:
         # ffprobe first: segment validation also needs audio presence,
@@ -1823,6 +1875,8 @@ async def get_video_properties(
             has_audio,
             audio_rate,
             audio_codec,
+            keyframes,
+            audio_duration,
         ) = await probe_with_ffprobe(url)
 
         # fallback to cv2 if needed; audio stays unknown there
@@ -1838,6 +1892,8 @@ async def get_video_properties(
                 audio_rate,
                 audio_codec,
             ) = probe_with_cv2(url)
+            keyframes = None
+            audio_duration = None
     else:
         # try cv2 first for local files, HTTP, RTMP
         (
@@ -1864,6 +1920,8 @@ async def get_video_properties(
                 has_audio,
                 audio_rate,
                 audio_codec,
+                keyframes,
+                audio_duration,
             ) = await probe_with_ffprobe(url)
 
     # last resort for RTSP: try TCP transport, since default UDP may be blocked
@@ -1878,6 +1936,8 @@ async def get_video_properties(
             has_audio,
             audio_rate,
             audio_codec,
+            keyframes,
+            audio_duration,
         ) = await probe_with_ffprobe(url, rtsp_transport="tcp")
 
     result: dict[str, Any] = {"has_valid_video": has_video}
@@ -1896,6 +1956,9 @@ async def get_video_properties(
             result["fourcc"] = fourcc
     if get_duration:
         result["duration"] = duration
+    if get_playback_index:
+        result["keyframes"] = keyframes
+        result["audio_duration"] = audio_duration
 
     return result
 

@@ -538,7 +538,9 @@ class TestSegmentStartChaining(unittest.IsolatedAsyncioTestCase):
     async def test_out_of_order_probes_chain_in_segment_order(self):
         maintainer = _build_chaining_maintainer(self.T0)
 
-        async def probe(_ffmpeg, cache_path, get_duration=False):
+        async def probe(
+            _ffmpeg, cache_path, get_duration=False, get_playback_index=False
+        ):
             # the earlier segment's probe finishes last
             if "chain0" in cache_path:
                 await asyncio.sleep(0.05)
@@ -756,3 +758,41 @@ class TestSegmentChainSeeding(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(calls[0].args[3].timestamp(), self.T0 + 10.75, places=3)
         # second segment chains off the first's in-memory end
         self.assertAlmostEqual(calls[1].args[2].timestamp(), self.T0 + 10.75, places=3)
+
+    async def test_single_probe_skips_second_playback_index_call(self):
+        maintainer = _build_chaining_maintainer(self.T0)
+        maintainer.audio_dropout_seconds = {}
+        probe = AsyncMock(
+            return_value={
+                "has_valid_video": True,
+                "duration": 10.0,
+                "has_audio": True,
+                "audio_rate": 16000,
+                "audio_codec": "aac",
+                "video_codec": "h264",
+                "keyframes": [0, 5000],
+                "audio_duration": 9.95,
+            }
+        )
+        playback_mock = AsyncMock(return_value=([0], 10.0))
+        recording = {
+            "start_time": datetime.datetime.fromtimestamp(self.T0, tz=datetime.UTC),
+            "cache_path": "/tmp/cache/test_cam@single.mp4",
+            "stream_type": "main",
+        }
+
+        with (
+            patch("frigate.record.maintainer.get_video_properties", probe),
+            patch("frigate.record.maintainer.get_playback_index", playback_mock),
+            patch(
+                "frigate.record.maintainer.os.path.getmtime",
+                MagicMock(side_effect=OSError("missing")),
+            ),
+        ):
+            await maintainer.validate_and_move_segment("test_cam", [], recording)
+
+        playback_mock.assert_not_awaited()
+        maintainer.move_segment.assert_awaited_once()
+        cached = maintainer.end_time_cache["/tmp/cache/test_cam@single.mp4"]
+        self.assertEqual(cached[6], [0, 5000])
+        self.assertEqual(cached[7], 9.95)
