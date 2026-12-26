@@ -41,6 +41,20 @@ from frigate.util.services import get_video_properties
 logger = logging.getLogger(__name__)
 
 
+def _move_staged_file(src: str, dst: str) -> None:
+    """Move a staged segment to its destination without copystat metadata calls.
+
+    shutil.move() across filesystems calls shutil.copy2() -> copystat(), which
+    raises PermissionError/OSError on SMB/CIFS/NFS mounts that disallow chmod
+    or utime. Using os.replace() with a shutil.copyfile() fallback avoids that.
+    """
+    try:
+        os.replace(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+        Path(src).unlink(missing_ok=True)
+
+
 class SegmentInfo:
     def __init__(
         self,
@@ -442,10 +456,10 @@ class RecordingMaintainer(threading.Thread):
         file_name = f"{start_time.strftime('%M.%S.mp4')}"
         file_path = os.path.join(directory, file_name)
 
+        staged_path = f"{cache_path}.faststart.tmp"
         try:
             if not os.path.exists(file_path):
                 start_frame = datetime.datetime.now().timestamp()
-                staged_path = f"{cache_path}.faststart.tmp"
 
                 async with self.move_semaphore:
                     # add faststart to kept segments to improve metadata reading
@@ -474,7 +488,7 @@ class RecordingMaintainer(threading.Thread):
                         return None
 
                     if os.path.exists(staged_path):
-                        await asyncio.to_thread(shutil.move, staged_path, file_path)
+                        await asyncio.to_thread(_move_staged_file, staged_path, file_path)
 
                 logger.debug(
                     f"Copied {file_path} in {datetime.datetime.now().timestamp() - start_frame} seconds."
@@ -509,10 +523,10 @@ class RecordingMaintainer(threading.Thread):
                     Recordings.dBFS.name: segment_info.average_dBFS,
                     Recordings.segment_size.name: segment_size,
                 }
-        except Exception as e:
-            logger.error(f"Unable to store recording segment {cache_path}")
+        except Exception:
+            logger.exception(f"Unable to store recording segment {cache_path}")
+            Path(staged_path).unlink(missing_ok=True)
             Path(cache_path).unlink(missing_ok=True)
-            logger.error(e)
 
         # clear end_time cache
         self.end_time_cache.pop(cache_path, None)
